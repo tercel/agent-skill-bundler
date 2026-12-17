@@ -1,4 +1,4 @@
-// Target agent definitions. Codex, OpenCode, and Gemini CLI are implemented;
+// Target agent definitions. Codex, OpenCode, Gemini CLI, and Pi are implemented;
 // the shape is designed so additional targets can be added as data without
 // touching the core.
 
@@ -28,6 +28,14 @@ export interface Target {
   commandsDir: string | null;
   /** File format for emitted slash commands, or null when unsupported. */
   commandFormat: 'markdown' | 'toml' | null;
+  /**
+   * Output layout for command files:
+   * - `nested`: `commands/<ns>/<command>` (OpenCode / Gemini);
+   * - `flat`: direct children of `commands/` named `<ns>.md` and
+   *   `<ns>-<command>.md`, because Pi prompt templates load only direct
+   *   `.md` children of `~/.pi/agent/prompts/`.
+   */
+  commandLayout?: 'nested' | 'flat';
   /**
    * How a sub-skill is exposed:
    * - `namespace`: the agent namespaces by parent dir (`<ns>:<alias>`, Codex);
@@ -221,10 +229,38 @@ export const GEMINI: Target = {
   pluginManifest: null,
 };
 
+export const PI: Target = {
+  id: 'pi',
+  skillsDir: '.pi/agent/skills',
+  commandsDir: '.pi/agent/prompts',
+  commandFormat: 'markdown',
+  commandLayout: 'flat',
+  nameStyle: 'prefix',
+  layout: 'rootless',
+  expandsAtIncludes: false,
+  toolRemap: {
+    AskUserQuestion: 'ask the user directly',
+    TodoWrite: 'track the task list in your response',
+    WebFetch: 'fetch the URL with bash',
+    WebSearch: 'search the web with bash',
+  },
+  // Pi has no built-in subagent mechanism; Task(...) call sites are left for
+  // manual adaptation (surfaced as a warning).
+  subagentMap: null,
+  subagentPhrase: 'a subagent ({agent})',
+  customAgents: [],
+  roleRules: [],
+  agentFormat: null,
+  agentsOutDir: '',
+  agentsInstallDir: '',
+  pluginManifest: null,
+};
+
 export const TARGETS: Record<string, Target> = {
   codex: CODEX,
   opencode: OPENCODE,
   gemini: GEMINI,
+  pi: PI,
 };
 
 export function getTarget(id: string): Target {

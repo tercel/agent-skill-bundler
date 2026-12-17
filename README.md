@@ -1,8 +1,8 @@
 # agent-skill-bundler
 
 Port Claude Code skill plugins to other agent platforms. **Codex**,
-**OpenCode**, and **Gemini CLI** are implemented targets; the pipeline is
-target-agnostic (see *Adding another target*). Works on **any** standard Claude
+**OpenCode**, **Gemini CLI**, and **Pi** are implemented targets; the pipeline
+is target-agnostic (see *Adding another target*). Works on **any** standard Claude
 plugin, and is *tuned* for this workspace's `*-forge` plugins — registered ones
 get precise alias maps and **cross-plugin** reference rewriting (e.g.
 `code-forge` → `spec-forge`) that a generic converter can't do.
@@ -161,19 +161,59 @@ most Claude runtime variables. Conversion reports the source and the
 unsupported behavior. `--no-strict` keeps compatible output and excludes
 entries that require manual migration.
 
+## Conversion model (Pi)
+
+Pi discovers skills recursively under `~/.pi/agent/skills/` (and the Agent
+Skills location `~/.agents/skills/`), stopping at a directory that holds
+`SKILL.md`. It has no plugin namespace, so a Pi bundle uses the same rootless,
+prefixed layout as OpenCode; `install` copies it to
+`~/.pi/agent/skills/<ns>/`.
+
+```
+~/.pi/agent/skills/code-forge/code-forge/SKILL.md       # /skill:code-forge
+~/.pi/agent/skills/code-forge/code-forge-plan/SKILL.md  # /skill:code-forge-plan
+~/.pi/agent/skills/code-forge/code-forge-shared/...
+~/.pi/agent/prompts/code-forge.md                       # /code-forge
+~/.pi/agent/prompts/code-forge-plan.md                  # /code-forge-plan
+```
+
+Transform differences:
+
+- Skill references such as `/spec-forge:prd` become prefixed skill IDs such as
+  `spec-forge-prd`. Skills are loaded by reading their `SKILL.md`, or forced via
+  `/skill:<id>`.
+- Claude `commands/*.md` become flat Markdown prompt templates with
+  `description` and `argument-hint`. Pi loads only direct `.md` children of
+  `~/.pi/agent/prompts/`, so commands are emitted as `commands/<ns>.md` and
+  `commands/<ns>-<command>.md` (`/<ns>`, `/<ns>-<command>`). `$ARGUMENTS`, `$1`,
+  and `${1:-default}` are preserved.
+- Prompt templates expand without a file base directory, so included shared
+  paths and resource paths inside inlined skills (`references/`, `scripts/`,
+  `assets/`, shared files) are rewritten to explicit installed paths under
+  `~/.pi/agent/skills/<ns>/...`. Nested `@` includes are inlined.
+- Flat command filenames are owned per bundle in metadata; cross-plugin
+  filename collisions fail conversion instead of overwriting or deleting
+  another plugin's prompt template.
+- Claude tools map to Pi wording (`AskUserQuestion` → "ask the user directly",
+  `TodoWrite`, `WebFetch`, `WebSearch`). Pi has no built-in subagent or custom
+  agent mechanism, so `Task(...)` call sites are left intact and reported as
+  warnings for manual review.
+- New Pi bundles record their target, skills, and owned command files in
+  `.agent-skill-bundler.json`.
+
 ## Self-enforced gates (no half-product)
 
 `convert` exits non-zero if any bundle violates a gate:
 
 - **A** — no unresolved external `@../` include remains.
-- **B** — no leftover Claude-style **slash** ref (`/<ns>:<skill>`) remains in Codex or OpenCode (the
-  bare `<ns>:<skill>` colon form is the correct Codex name and is allowed).
-- **B2** — prefix targets (OpenCode): no leftover bare `<ns>:<skill>` colon ref
+- **B** — no leftover Claude-style **slash** ref (`/<ns>:<skill>`) remains in Codex, OpenCode, or Pi
+  (the bare `<ns>:<skill>` colon form is the correct Codex name and is allowed).
+- **B2** — prefix targets (OpenCode and Pi): no leftover bare `<ns>:<skill>` colon ref
   either; the only valid form is `<ns>-<skill>`.
 - **C** — every skill's directory name equals its frontmatter `name`.
 - **D** — shared resource references resolve. Gemini validates the source
   before embedding the reference or copying the resource into a skill.
-- **E** — rootless targets (OpenCode and Gemini): the bundle root has no
+- **E** — rootless targets (OpenCode, Gemini, and Pi): the bundle root has no
   `SKILL.md`. The entry skill, when present, is a child directory.
 
 Non-fatal **warnings** surface source-side issues the conversion can't fix:
@@ -203,23 +243,27 @@ npm install && npm run build
 agent-skill-bundler convert ../spec-forge ../code-forge ../apcore-skills --out ./out/codex
 agent-skill-bundler convert ../spec-forge ../code-forge --target opencode
 agent-skill-bundler convert ../spec-forge ../code-forge --target gemini
+agent-skill-bundler convert ../apcore-skills --target pi
 
 # verify a bundle actually loads in the target
 agent-skill-bundler verify ./out/codex/spec-forge            # codex debug prompt-input
 agent-skill-bundler verify ./out/opencode/code-forge         # static OpenCode scan check
 agent-skill-bundler verify ./out/gemini/code-forge           # Gemini layout and YAML checks
+agent-skill-bundler verify ./out/pi/apcore-skills            # standalone Pi layout check
 
-# install a bundle (Codex symlinks; OpenCode copies nested; Gemini copies flat)
+# install a bundle (Codex symlinks; OpenCode/Pi copy nested; Gemini copies flat)
 agent-skill-bundler install ./out/codex/spec-forge               # -> ~/.agents/skills/spec-forge
 agent-skill-bundler install ./out/opencode/code-forge            # -> ~/.config/opencode/skills/code-forge
 agent-skill-bundler install ./out/gemini/code-forge              # -> ~/.gemini/skills/code-forge*
+agent-skill-bundler install ./out/pi/apcore-skills               # -> ~/.pi/agent/skills/apcore-skills
 agent-skill-bundler install ./out/codex/spec-forge --home /tmp/test
 ```
 
-New Gemini bundles record their target and namespace in
-`.agent-skill-bundler.json`. Keep sibling `commands/` and `agents/` directories
-when moving the output. Older bundles use layout-based inference and can pass
-`--target` explicitly.
+New Gemini and Pi bundles record their target and namespace in
+`.agent-skill-bundler.json`. `verify` and `install` infer `--target` from that
+metadata, or from a target-named path segment such as `apcore-pi`; `--target`
+is only needed for legacy bundles with neither clue. Keep sibling `commands/`
+and `agents/` directories when moving the output.
 
 Gemini installation records the files it owns. Reinstalling updates those
 files and removes obsolete ones whose contents are unchanged. It reports
@@ -227,7 +271,10 @@ name conflicts before replacing files. Upgrading a bundled default agent also
 updates its co-owners when the installed agent is unchanged. If an older
 install predates ownership tracking, move the conflicting files out of the way
 before reinstalling.
-Codex and OpenCode replace the corresponding bundle entry on reinstall.
+Codex, OpenCode, and Pi replace the corresponding bundle entry on reinstall.
+Pi also tracks each bundle's flat prompt templates and removes stale templates
+when commands are renamed or deleted; verify checks the declared template files
+against what was installed.
 
 In Codex: restart, then `/skills` or name a skill, e.g. `spec-forge:prd`.
 
@@ -236,6 +283,9 @@ skill by ID (`code-forge-plan`) or mention `@code-forge-plan`.
 
 In Gemini CLI: run `/skills reload` and `/commands reload` (or restart); use
 `/code-forge:plan` or let Gemini activate `code-forge-plan` via `activate_skill`.
+
+In Pi: run `/reload` (or restart); use `/code-forge` or `/code-forge-plan`
+prompt templates, or force a skill with `/skill:code-forge-plan`.
 
 ## Verifying (three tiers)
 
@@ -250,6 +300,9 @@ In Gemini CLI: run `/skills reload` and `/commands reload` (or restart); use
    `SKILL.md`, skip hidden/`node_modules`, six levels deep) and reports command
    entries. Gemini verifies the flat layout, required YAML fields and declared
    skill IDs offline, and checks the command count against the bundle metadata.
+   Pi verify mirrors its recursive skill scan (stop at `SKILL.md`), validates
+   skill frontmatter (including the required non-empty description), and
+   checks installed prompt templates against the bundle metadata.
 3. **Interactive** — `codex` → `/skills`, then invoke `spec-forge:prd` on a real
    task and watch it run. (End-to-end; this one calls the model.)
 
@@ -259,10 +312,11 @@ safety on the converter itself.
 ## Adding another target (Cursor, Windsurf, ...)
 
 The core pipeline is target-agnostic; a target is data in `src/targets.ts`
-(`skillsDir`, `commandsDir`, `commandFormat`, `nameStyle`, `layout`,
-`skillsInstallFlat`, `toolRemap`, `expandsAtIncludes`, agent format).
+(`skillsDir`, `commandsDir`, `commandFormat`, `commandLayout`, `nameStyle`,
+`layout`, `skillsInstallFlat`, `toolRemap`, `expandsAtIncludes`, agent format).
 `nameStyle` + `layout` are the two axes that matter: `namespace`/`bundle`
-(Codex) vs `prefix`/`rootless` (OpenCode, Gemini).
+(Codex) vs `prefix`/`rootless` (OpenCode, Gemini, Pi). `commandLayout` selects
+nested command files (OpenCode/Gemini) or flat prefixed files (Pi).
 
 ## Scope
 

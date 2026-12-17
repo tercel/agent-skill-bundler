@@ -1,7 +1,7 @@
 {
   "name": "agent-skill-bundler",
-  "version": "0.4.1",
-  "description": "Port Claude Code skill plugins to other agent platforms — Codex, OpenCode, and Gemini CLI targets. Produces namespace-prefixed skills, inlined shared includes, cross-plugin reference rewriting, slash-command conversion, and self-enforced gates.",
+  "version": "0.5.0",
+  "description": "Port Claude Code skill plugins to other agent platforms — Codex, OpenCode, Gemini CLI, and Pi targets. Produces namespace-prefixed skills, inlined shared includes, cross-plugin reference rewriting, slash-command conversion, and self-enforced gates.",
   "type": "module",
   "bin": {
     "agent-skill-bundler": "./dist/index.js"
@@ -22,6 +22,7 @@
     "codex",
     "opencode",
     "gemini-cli",
+    "pi",
     "skills",
     "agent-skills",
     "converter",

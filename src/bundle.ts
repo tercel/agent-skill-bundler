@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import YAML from 'yaml';
+import { TARGETS } from './targets.js';
 
 export const BUNDLE_METADATA_FILENAME = '.agent-skill-bundler.json';
 
@@ -9,6 +10,8 @@ export interface BundleMetadata {
   namespace: string;
   skills: string[];
   commands?: number;
+  /** Flat command output files owned by the bundle (Pi prompt templates). */
+  commandFiles?: string[];
 }
 
 /** A single visible path component, independent of the current OS. */
@@ -27,20 +30,36 @@ export function readBundleMetadata(bundle: string): BundleMetadata | undefined {
   const metadata: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (
     typeof metadata !== 'object' || !metadata ||
-    !('target' in metadata) || metadata.target !== 'gemini' ||
+    !('target' in metadata) || typeof metadata.target !== 'string' ||
+    !Object.hasOwn(TARGETS, metadata.target) ||
     !('namespace' in metadata) || !isArtifactName(metadata.namespace) ||
     !('skills' in metadata) || !Array.isArray(metadata.skills) ||
     !metadata.skills.every(isArtifactName) ||
     ('commands' in metadata &&
       (typeof metadata.commands !== 'number' ||
-        !Number.isSafeInteger(metadata.commands) || metadata.commands < 0))
+        !Number.isSafeInteger(metadata.commands) || metadata.commands < 0)) ||
+    ('commandFiles' in metadata &&
+      (!Array.isArray(metadata.commandFiles) ||
+        !metadata.commandFiles.every((name) =>
+          isArtifactName(name) && /\.(?:md|toml)$/.test(name))))
   ) {
     throw new Error(`Invalid bundle metadata: ${file}`);
   }
   const commands = 'commands' in metadata && typeof metadata.commands === 'number'
     ? metadata.commands
     : undefined;
-  return { target: metadata.target, namespace: metadata.namespace, skills: metadata.skills, commands };
+  const commandFiles = 'commandFiles' in metadata &&
+    Array.isArray(metadata.commandFiles) &&
+    metadata.commandFiles.every((name): name is string => typeof name === 'string')
+    ? metadata.commandFiles
+    : undefined;
+  return {
+    target: metadata.target,
+    namespace: metadata.namespace,
+    skills: metadata.skills,
+    commands,
+    ...(commandFiles ? { commandFiles } : {}),
+  };
 }
 
 /** Read the fields that make a generated SKILL.md discoverable by Gemini CLI. */

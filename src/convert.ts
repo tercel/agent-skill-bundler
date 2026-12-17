@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import YAML from 'yaml';
-import { isArtifactName, writeBundleMetadata } from './bundle.js';
+import { isArtifactName, readBundleMetadata, writeBundleMetadata } from './bundle.js';
 import { readClaudePlugin, type ClaudeCommandSource, type ClaudeSkillSource } from './claude.js';
 import { lowerGeminiBody, mapClaudePromptText, normalizeGeminiSkill, serializeGeminiCommand } from './gemini.js';
 import {
@@ -345,6 +345,7 @@ function relocateSharedPaths(
   bundleDir: string,
   ns: string,
   sharedDirs: string[],
+  fixedBase?: string,
 ): { body: string; count: number } {
   let count = 0;
   const alt = sharedDirs.map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
@@ -356,6 +357,7 @@ function relocateSharedPaths(
   );
   const out = body.replace(re, (_m, _pfx: string, dir: string, rest: string) => {
     count++;
+    if (fixedBase !== undefined) return `${fixedBase}/${ns}-${dir}/${rest}`;
     let base = path.relative(fileDir, path.join(bundleDir, `${ns}-${dir}`));
     if (base === '') base = '.';
     return `${base}/${rest}`;
@@ -493,6 +495,79 @@ function embedGeminiCommandResources(
   return { body: [prompt, ...appendix].join('\n\n'), inlined: references.size };
 }
 
+interface PiIncludeContext {
+  pluginDir: string;
+  ns: string;
+  sharedDirs: string[];
+  spec: PluginSpec;
+  target: Target;
+}
+
+interface ResolveIncludesOptions {
+  inlineInternal?: boolean;
+  gemini?: GeminiConversion;
+  depth?: number;
+  stack?: string[];
+  pi?: PiIncludeContext;
+}
+
+interface IncludeResult {
+  body: string;
+  inlined: number;
+  bundledReads: number;
+  violations: string[];
+}
+
+function piSkillsHome(target: Target): string {
+  return `~/${target.skillsDir.replace(/^\.\//, '').replace(/\\/g, '/')}`;
+}
+
+/** Map a source file inside a Claude plugin's skills/ tree to its installed Pi path. */
+function piInstalledSourceFile(absFile: string, pi: PiIncludeContext): string | undefined {
+  const skillsRoot = path.resolve(pi.pluginDir, 'skills');
+  const resolved = path.resolve(absFile);
+  if (!inside(skillsRoot, resolved)) return undefined;
+  const parts = path.relative(skillsRoot, resolved).split(path.sep).filter(Boolean);
+  if (!parts.length) return undefined;
+  const first = parts[0];
+  const destId = pi.sharedDirs.includes(first)
+    ? `${pi.ns}-${first}`
+    : targetSkillDir(pi.spec, pi.target, first);
+  return `${piSkillsHome(pi.target)}/${pi.ns}/${destId}/${parts.slice(1).join('/')}`.replace(/\/+/g, '/');
+}
+
+/**
+ * Prompt templates have no file path at expansion time, so relative resource
+ * paths inside inlined skills (references/, scripts/, assets/, shared/) cannot
+ * resolve against the user's working directory. Rewrite them to explicit
+ * installed paths under `~/.pi/agent/skills/`.
+ */
+function rewritePiIncludedContent(body: string, sourceAbs: string, pi: PiIncludeContext): string {
+  const installedFile = piInstalledSourceFile(sourceAbs, pi);
+  let out = body;
+  if (installedFile) {
+    const installedDir = installedFile.slice(0, installedFile.lastIndexOf('/'));
+    const sourceDir = path.dirname(path.resolve(sourceAbs));
+    const resourceRe = /(?<![\w@/.-])(@?)(\.\/)?((?:references|scripts|assets|templates|examples)\/[\w./-]*[\w/-])/g;
+    out = out.replace(
+      resourceRe,
+      (token: string, _at: string, _dot: string | undefined, rel: string) => {
+        const candidate = path.resolve(sourceDir, rel);
+        if (!inside(pi.pluginDir, candidate) || !exists(candidate)) return token;
+        return `${installedDir}/${rel}`;
+      },
+    );
+  }
+  return relocateSharedPaths(
+    out,
+    path.dirname(path.resolve(sourceAbs)),
+    path.dirname(path.resolve(pi.pluginDir)),
+    pi.ns,
+    pi.sharedDirs,
+    `${piSkillsHome(pi.target)}/${pi.ns}`,
+  ).body;
+}
+
 /**
  * Resolve `@path` include directives that sit on their own line.
  * - external (outside skillDir, e.g. ../shared/x.md): inline the file content.
@@ -504,11 +579,15 @@ function resolveIncludes(
   body: string,
   skillDir: string,
   target: Target,
-  inlineInternal = false,
-  gemini?: GeminiConversion,
-): { body: string; inlined: number; bundledReads: number } {
+  options: ResolveIncludesOptions = {},
+): IncludeResult {
+  const inlineInternal = options.inlineInternal ?? false;
+  const gemini = options.gemini;
+  const depth = options.depth ?? 0;
+  const stack = options.stack ?? [];
   let inlined = 0;
   let bundledReads = 0;
+  const violations: string[] = [];
   const lines = body.split('\n');
   const out: string[] = [];
   for (const line of lines) {
@@ -530,6 +609,13 @@ function resolveIncludes(
       gemini.violations.push(`${skillDir}: include "${rel}" escapes the Claude plugin`);
       continue;
     }
+    const canonical = fs.realpathSync(abs);
+    if (stack.includes(canonical)) {
+      const chain = [...stack, canonical].map((p) => path.basename(p)).join(' -> ');
+      violations.push(`${abs}: include cycle detected (${chain})`);
+      out.push(line);
+      continue;
+    }
     const insideSkill = !path.relative(skillDir, abs).startsWith('..');
     if (insideSkill && !inlineInternal && !target.expandsAtIncludes) {
       const hint = trailing ? ` ${trailing}` : '';
@@ -539,16 +625,39 @@ function resolveIncludes(
     }
     // external include -> inline (the file won't travel with the flat skill)
     if (trailing) out.push(`> Note: ${trailing}`);
-    const content = read(abs).trim();
+    let content = read(abs).trim();
+    let nestedInlined = 0;
+    let nestedReads = 0;
+    if (!gemini) {
+      if (depth < 20) {
+        // Included files can carry their own @includes; those won't travel with
+        // the flattened output either, so resolve them relative to the included
+        // file before splicing the content in.
+        const nested = resolveIncludes(content, path.dirname(abs), target, {
+          inlineInternal: true,
+          depth: depth + 1,
+          stack: [...stack, canonical],
+          pi: options.pi,
+        });
+        content = nested.body;
+        nestedInlined = nested.inlined;
+        nestedReads = nested.bundledReads;
+        violations.push(...nested.violations);
+      } else {
+        violations.push(`${abs}: include nesting exceeds maximum depth 20`);
+      }
+    }
+    if (options.pi) content = rewritePiIncludedContent(content, abs, options.pi);
     const label = path.basename(rel);
     // marker uses the bare filename (not a path) so later path-rewrite passes
     // don't treat it as a live reference.
     out.push(`<!-- inlined: ${label} -->`);
     out.push(content);
     out.push(`<!-- /inlined: ${label} -->`);
-    inlined++;
+    inlined += 1 + nestedInlined;
+    bundledReads += nestedReads;
   }
-  return { body: out.join('\n'), inlined, bundledReads };
+  return { body: out.join('\n'), inlined, bundledReads, violations };
 }
 
 /** Merge a frontmatter `instructions:` value into the body (Codex ignores it). */
@@ -585,6 +694,7 @@ interface Stats {
   bundledReads: number;
   crossRefs: number;
   subagents: number;
+  violations: string[];
 }
 
 /** Apply the full transform pipeline to one markdown file in place. */
@@ -607,7 +717,8 @@ function transformFile(
   const source = path.join(srcDir, path.basename(destFile));
 
   let body = isRootSkill ? mergeInstructions(data, rawBody) : rawBody;
-  const inc = resolveIncludes(body, srcDir, target, false, gemini);
+  const inc = resolveIncludes(body, srcDir, target, { gemini });
+  stats.violations.push(...inc.violations);
   body = inc.body;
   if (gemini && isRootSkill) {
     const lower = lowerGeminiBody(body, data, 'skill', isRootSkillName);
@@ -768,6 +879,15 @@ function generateOrchestrator(
         `| Skill name | Capability |\n|---|---|\n${rows}\n\n` +
         (body ? `When asked to run the full ${spec.ns} chain, follow the workflow below.\n\n---\n\n`
           : `Use the available capabilities that match the user's request.\n`)
+      : target.id === 'pi'
+        ? `# ${spec.ns}\n\n` +
+          `Orchestrator entry point for the **${spec.ns}** suite. Pi loads these ` +
+          `skills from \`~/.pi/agent/skills/\`; load a capability by reading its ` +
+          `\`SKILL.md\`, or invoke \`/skill:<name>\`:\n\n` +
+          `| Pi skill | Capability |\n|---|---|\n${rows}\n\n` +
+          `Prompt templates are available as \`/${spec.ns}\` and ` +
+          `\`/${spec.ns}-<command>\`. When asked to run the full ${spec.ns} chain, ` +
+          `follow the workflow below.\n\n---\n\n`
       : target.nameStyle === 'prefix'
         ? `# ${spec.ns}\n\n` +
           `Orchestrator entry point for the **${spec.ns}** suite. These skills have no ` +
@@ -859,6 +979,13 @@ function verify(bundleDir: string, target: Target, orchestrator: string | null =
         );
       }
     }
+    // Pi refuses to load skills without a non-empty frontmatter description.
+    if (target.id === 'pi' && isSkillMd) {
+      const desc = data['description'];
+      if (typeof desc !== 'string' || !desc.trim()) {
+        violations.push(`${f}: missing required non-empty frontmatter description for Pi`);
+      }
+    }
     // Gate D: every relocated `<ns>-shared/...` reference resolves on disk
     if (target.id === 'gemini') continue; // Gemini resources were checked in the source tree.
     const reShared = new RegExp(
@@ -913,6 +1040,13 @@ function findUnresolvedRefs(
  *   them by relative path (`commands/<ns>/plan.md` -> `/ns/plan`,
  *   `commands/<ns>.md` -> `/ns`). `$ARGUMENTS` and `$1` are preserved.
  */
+interface FlatCommandOwnership {
+  /** Flat command files owned by this bundle on a previous conversion. */
+  previousFiles: Set<string>;
+  /** Flat command files owned by sibling bundles (filename -> namespace). */
+  foreignOwners: Map<string, string>;
+}
+
 function convertCommands(
   spec: PluginSpec,
   target: Target,
@@ -921,13 +1055,21 @@ function convertCommands(
   currentSkills: Set<string>,
   namespaces: string[],
   stats: Stats,
-): { count: number; warnings: string[] } {
+  flatOwnership?: FlatCommandOwnership,
+): { count: number; warnings: string[]; files: string[] } {
   const warnings: string[] = [];
   const srcDir = path.join(pluginDir, 'commands');
-  if (!target.commandsDir || !target.commandFormat || !exists(srcDir)) return { count: 0, warnings };
+  if (!target.commandsDir || !target.commandFormat || !exists(srcDir)) return { count: 0, warnings, files: [] };
 
   const sharedDirs = spec.sharedDirs ?? ['shared'];
   const bundleDir = path.join(outRoot, spec.ns);
+  // Pi prompt templates expand without a base directory, so paths must point at
+  // the explicit installed skills tree rather than a relative location.
+  const piContext: PiIncludeContext | undefined = target.id === 'pi'
+    ? { pluginDir, ns: spec.ns, sharedDirs, spec, target }
+    : undefined;
+  const fixedSharedBase = piContext ? `${piSkillsHome(target)}/${spec.ns}` : undefined;
+  const flat = target.commandLayout === 'flat';
   const names = fs
     .readdirSync(srcDir, { withFileTypes: true })
     .filter((e) => e.isFile() && e.name.endsWith('.md'))
@@ -935,6 +1077,7 @@ function convertCommands(
     .sort();
 
   let count = 0;
+  const files: string[] = [];
   const dropped = new Map<string, number>();
   for (const name of names) {
     const src = path.join(srcDir, name);
@@ -943,36 +1086,64 @@ function convertCommands(
     const dest =
       cmdName === spec.ns
         ? path.join(outRoot, 'commands', name)
-        : path.join(outRoot, 'commands', spec.ns, name);
+        : flat
+          ? path.join(outRoot, 'commands', `${spec.ns}-${cmdName.replace(/:/g, '-')}.md`)
+          : path.join(outRoot, 'commands', spec.ns, name);
     const destDir = path.dirname(dest);
+    const destName = path.basename(dest);
+    if (flat && flatOwnership) {
+      const owner = flatOwnership.foreignOwners.get(destName);
+      if (owner) {
+        stats.violations.push(
+          `commands/${destName}: filename conflicts with a prompt template owned by plugin "${owner}"`,
+        );
+        continue;
+      }
+      if (exists(dest) && !flatOwnership.previousFiles.has(destName)) {
+        stats.violations.push(
+          `commands/${destName}: destination already exists and is not owned by bundle "${spec.ns}"`,
+        );
+        continue;
+      }
+    }
 
     // Command templates do not expand @path and travel as standalone files, so
     // every real include is inlined (internal ones included).
-    let body = resolveIncludes(rawBody, srcDir, target, true).body;
+    const inc = resolveIncludes(rawBody, srcDir, target, { inlineInternal: true, pi: piContext });
+    stats.violations.push(...inc.violations);
+    let body = inc.body;
     body = remapTools(body, target);
     const sa = adaptSubagents(body, target);
     body = sa.body;
     stats.subagents += sa.count;
     body = rewriteCrossRefs(body, namespaces, target).body;
     body = rewriteSkillPaths(body, spec, currentSkills, target).body;
-    body = relocateSharedPaths(body, destDir, bundleDir, spec.ns, sharedDirs).body;
+    body = relocateSharedPaths(body, destDir, bundleDir, spec.ns, sharedDirs, fixedSharedBase).body;
 
-    // Keep only frontmatter OpenCode understands; Claude-only fields are dropped.
+    // Keep only frontmatter the target understands; Claude-only fields are dropped.
     const out: Record<string, unknown> = {};
     if (typeof data['description'] === 'string') {
       let d = remapTools(data['description'], target);
       d = rewriteCrossRefs(d, namespaces, target).body;
       d = rewriteSkillPaths(d, spec, currentSkills, target).body;
+      d = relocateSharedPaths(d, destDir, bundleDir, spec.ns, sharedDirs, fixedSharedBase).body;
       out['description'] = d;
     }
-    for (const key of ['agent', 'subagent', 'subtask']) {
-      if (key in data) out[key] = data[key];
+    if (target.id === 'pi') {
+      if (typeof data['argument-hint'] === 'string') out['argument-hint'] = data['argument-hint'];
+    } else {
+      for (const key of ['agent', 'subagent', 'subtask']) {
+        if (key in data) out[key] = data[key];
+      }
+      if (typeof data['model'] === 'string') {
+        if (data['model'].includes('/')) out['model'] = data['model'];
+        else warnings.push(`${src}: dropped command model "${data['model']}" (needs provider/model)`);
+      }
     }
-    if (typeof data['model'] === 'string') {
-      if (data['model'].includes('/')) out['model'] = data['model'];
-      else warnings.push(`${src}: dropped command model "${data['model']}" (needs provider/model)`);
-    }
-    for (const key of ['allowed-tools', 'argument-hint', 'name']) {
+    const droppedKeys = target.id === 'pi'
+      ? ['allowed-tools', 'name', 'agent', 'subagent', 'subtask', 'model']
+      : ['allowed-tools', 'argument-hint', 'name'];
+    for (const key of droppedKeys) {
       if (key in data) dropped.set(key, (dropped.get(key) ?? 0) + 1);
     }
 
@@ -988,12 +1159,13 @@ function convertCommands(
       dest,
       Object.keys(out).length ? joinFrontmatter(out, body) : body,
     );
+    if (flat) files.push(path.basename(dest));
     count++;
   }
   for (const [key, n] of dropped) {
     warnings.push(`${n} command file(s): dropped Claude-only frontmatter "${key}"`);
   }
-  return { count, warnings };
+  return { count, warnings, files };
 }
 
 function geminiCommandRef(ns: string, name: string): string {
@@ -1056,8 +1228,9 @@ function convertGeminiCommands(
 
     let includesInlined = 0;
     const instructions = mapClaudePromptText(mergeInstructions(data, fields.body), (text) => {
-      const includes = resolveIncludes(text, command.dir, target, true, gemini);
+      const includes = resolveIncludes(text, command.dir, target, { inlineInternal: true, gemini });
       includesInlined += includes.inlined;
+      stats.violations.push(...includes.violations);
       return includes.body;
     });
     const embedded = embedGeminiCommandResources(
@@ -1176,16 +1349,52 @@ export function convertPlugin(
   if (gemini && (inside(bundleDir, fs.realpathSync(pluginDir)) || path.resolve(outRoot) === fs.realpathSync(pluginDir))) {
     throw new Error(`Gemini output would replace files in the Claude plugin: ${outRoot}`);
   }
+  let flatOwnership: FlatCommandOwnership | undefined;
+  if (target.commandLayout === 'flat' && target.commandsDir) {
+    const previousFiles = new Set<string>();
+    try {
+      const previous = readBundleMetadata(bundleDir);
+      if (previous?.target === target.id) {
+        for (const file of previous.commandFiles ?? []) previousFiles.add(file);
+      }
+    } catch {
+      // A malformed previous bundle is replaced below.
+    }
+    const foreignOwners = new Map<string, string>();
+    if (exists(outRoot)) {
+      for (const entry of fs.readdirSync(outRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === ns) continue;
+        try {
+          const sibling = readBundleMetadata(path.join(outRoot, entry.name));
+          if (sibling?.target !== target.id) continue;
+          for (const file of sibling.commandFiles ?? []) {
+            if (!foreignOwners.has(file)) foreignOwners.set(file, sibling.namespace);
+          }
+        } catch {
+          // Ignore malformed sibling metadata.
+        }
+      }
+    }
+    flatOwnership = { previousFiles, foreignOwners };
+    const commandsRoot = path.join(outRoot, 'commands');
+    if (exists(commandsRoot)) {
+      // Remove only flat command files this bundle owned on a previous run.
+      for (const file of previousFiles) {
+        if (foreignOwners.has(file)) continue;
+        fs.rmSync(path.join(commandsRoot, file), { force: true });
+      }
+    }
+  }
   fs.rmSync(bundleDir, { recursive: true, force: true });
   fs.mkdirSync(bundleDir, { recursive: true });
-  if (target.commandsDir) {
-    // Clear this plugin's previous command output so deleted commands don't linger.
+  if (target.commandsDir && target.commandLayout !== 'flat') {
+    // Clear this plugin's previous nested command output so deleted commands don't linger.
     const cmdExt = target.commandFormat === 'toml' ? '.toml' : '.md';
     fs.rmSync(path.join(outRoot, 'commands', ns), { recursive: true, force: true });
     fs.rmSync(path.join(outRoot, 'commands', `${ns}${cmdExt}`), { force: true });
   }
 
-  const stats: Stats = { inlined: 0, bundledReads: 0, crossRefs: 0, subagents: 0 };
+  const stats: Stats = { inlined: 0, bundledReads: 0, crossRefs: 0, subagents: 0, violations: [] };
   const produced: string[] = [];
   const availableSkills: string[] = [];
   let rootAssets: GeminiSkillAssets | undefined;
@@ -1237,8 +1446,9 @@ export function convertPlugin(
         [...geminiCommands.values()], gemini, spec, target, outRoot, currentSkills, namespaces, stats, rootAssets,
       ),
       warnings: [...gemini.warnings, ...summarizeGeminiMetaWarnings(gemini)],
+      files: [] as string[],
     }
-    : convertCommands(spec, target, pluginDir, outRoot, currentSkills, namespaces, stats);
+    : convertCommands(spec, target, pluginDir, outRoot, currentSkills, namespaces, stats, flatOwnership);
   // A real plugin-root skill already occupies the namespace. Keep a
   // command-only root manual unless another command needs a resource skill.
   const syntheticOrchestrator = !gemini || !hasRootSource ||
@@ -1253,6 +1463,14 @@ export function convertPlugin(
       namespace: ns,
       skills: syntheticOrchestrator ? [gemini.orchestrator, ...produced] : produced,
       commands: cmdResult.count,
+    });
+  } else if (target.id === 'pi') {
+    writeBundleMetadata(bundleDir, {
+      target: target.id,
+      namespace: ns,
+      skills: syntheticOrchestrator ? [ns, ...produced] : produced,
+      commands: cmdResult.count,
+      commandFiles: cmdResult.files,
     });
   }
 
@@ -1296,7 +1514,11 @@ export function convertPlugin(
   }
 
   const expectedOrchestrator = gemini && !syntheticOrchestrator && !rootAssets ? null : gemini?.orchestrator;
-  const violations = [...new Set([...verify(bundleDir, target, expectedOrchestrator), ...gemini?.violations ?? []])];
+  const violations = [...new Set([
+    ...verify(bundleDir, target, expectedOrchestrator),
+    ...gemini?.violations ?? [],
+    ...stats.violations,
+  ])];
   const warnings = known
     ? findUnresolvedRefs(bundleDir, known, target).map(
         (r) => `cross-ref ${r} resolves to no known skill (source-side dangling ref)`,

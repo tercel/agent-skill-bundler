@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { readBundleMetadata, readGeminiSkillName, type BundleMetadata } from './bundle.js';
 import { convertPlugin, pluginSkillNames, writeCustomAgents } from './convert.js';
 import { installGeminiBundle, type InstallResult } from './gemini-install.js';
-import { getTarget, type Target } from './targets.js';
+import { TARGETS, getTarget, type Target } from './targets.js';
 
 interface Args {
   _: string[];
@@ -38,10 +38,12 @@ function usage(): void {
   process.stdout.write(`agent-skill-bundler — port Claude Code skill plugins to other agent platforms
 
 Usage:
-  agent-skill-bundler convert <pluginDir...> [--out <dir>] [--target codex|opencode|gemini] [--no-strict]
-  agent-skill-bundler verify  <bundleDir> [--target codex|opencode|gemini] [--home <path>]
-  agent-skill-bundler install <bundleDir> [--target codex|opencode|gemini] [--home <path>]
+  agent-skill-bundler convert <pluginDir...> [--out <dir>] [--target codex|opencode|gemini|pi] [--no-strict]
+  agent-skill-bundler verify  <bundleDir> [--target codex|opencode|gemini|pi] [--home <path>]
+  agent-skill-bundler install <bundleDir> [--target codex|opencode|gemini|pi] [--home <path>]
   agent-skill-bundler --version | -v
+  verify/install infer the target from bundle metadata or path; --target is
+  only needed for legacy bundles without metadata or target-named paths.
 
 Targets:
   codex     ~/.agents/skills; namespaced skill names (<ns>:<alias>); no commands.
@@ -51,14 +53,17 @@ Targets:
   gemini    ~/.gemini/skills + ~/.gemini/commands + ~/.gemini/agents; flat
             1-level prefixed skills (<ns>-<alias>); Claude commands become TOML
             (/<ns>:<command>); custom agents become markdown.
+  pi        ~/.pi/agent/skills + ~/.pi/agent/prompts; rootless prefixed skills
+            (<ns>-<alias>, invoked via /skill:<id>); Claude commands become flat
+            Markdown prompt templates (/<ns>, /<ns>-<command>).
 
 Notes:
   convert  fails (exit 1) if any conversion gate is violated, unless --no-strict.
   verify   installs into a throwaway HOME and asserts the target discovers every
            skill. Codex uses 'codex debug prompt-input' (no model call); OpenCode
-           gets a static layout check; Gemini checks skill layout and frontmatter.
+           and Pi get static layout checks; Gemini checks skill layout and frontmatter.
   install  installs the bundle into the target's global config dir (Codex
-           symlinks, OpenCode copies nested, Gemini copies flat) plus commands/agents.
+           symlinks, OpenCode/Pi copy nested, Gemini copies flat) plus commands/agents.
 `);
 }
 
@@ -153,6 +158,45 @@ function installBundle(
   fs.mkdirSync(skillsDestRoot, { recursive: true });
   const dest = path.join(skillsDestRoot, ns);
 
+  // Flat command layouts need explicit ownership to remove stale templates and
+  // avoid clobbering another installed bundle's prompt template.
+  let flatPreviousFiles: string[] = [];
+  const flatForeignOwners = new Map<string, string>();
+  let flatExpected: string[] | undefined;
+  if (target.commandLayout === 'flat' && target.commandsDir) {
+    try {
+      const previous = readBundleMetadata(dest);
+      if (previous?.target === target.id) flatPreviousFiles = previous.commandFiles ?? [];
+    } catch {
+      // Ignore malformed previous install metadata; it is replaced below.
+    }
+    for (const entry of fs.readdirSync(skillsDestRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === ns) continue;
+      try {
+        const sibling = readBundleMetadata(path.join(skillsDestRoot, entry.name));
+        if (sibling?.target !== target.id) continue;
+        for (const file of sibling.commandFiles ?? []) {
+          if (!flatForeignOwners.has(file)) flatForeignOwners.set(file, sibling.namespace);
+        }
+      } catch {
+        // Ignore malformed sibling metadata.
+      }
+    }
+    if (metadata?.commandFiles) {
+      flatExpected = metadata.commandFiles;
+      const cmdSrcRoot = path.join(outRoot, 'commands');
+      for (const file of flatExpected) {
+        const owner = flatForeignOwners.get(file);
+        if (owner) {
+          throw new Error(`Prompt template collision for ${file}, owned by ${owner}`);
+        }
+        if (!fs.existsSync(path.join(cmdSrcRoot, file))) {
+          throw new Error(`Bundle metadata declares missing command file: commands/${file}`);
+        }
+      }
+    }
+  }
+
   if (target.layout === 'rootless') {
     // OpenCode's scanner is documented to stop at a SKILL.md but says nothing
     // about symlinked sources; copy so discovery never depends on that.
@@ -178,13 +222,37 @@ function installBundle(
     }
   }
 
-  // Install only this bundle's OpenCode commands.
+  // Install only this bundle's commands (nested for OpenCode, flat for Pi).
   let commands = 0;
   if (target.commandsDir) {
     const cmdExt = target.commandFormat === 'toml' ? '.toml' : '.md';
     const cmdSrcRoot = path.join(outRoot, 'commands');
-    if (fs.existsSync(cmdSrcRoot)) {
-      const cmdDestRoot = path.join(home, target.commandsDir);
+    const cmdDestRoot = path.join(home, target.commandsDir);
+    if (target.commandLayout === 'flat') {
+      const copiedFlat = new Set<string>();
+      const copyFlat = (name: string) => {
+        const src = path.join(cmdSrcRoot, name);
+        const dst = path.join(cmdDestRoot, name);
+        fs.mkdirSync(cmdDestRoot, { recursive: true });
+        fs.rmSync(dst, { recursive: true, force: true });
+        fs.cpSync(src, dst, { recursive: true, dereference: true });
+        copiedFlat.add(name);
+        commands++;
+      };
+      if (flatExpected) {
+        for (const file of flatExpected) copyFlat(file);
+      } else if (fs.existsSync(cmdSrcRoot)) {
+        for (const e of fs.readdirSync(cmdSrcRoot, { withFileTypes: true })) {
+          const isOurs = e.name === `${ns}${cmdExt}` ||
+            (e.name.startsWith(`${ns}-`) && e.name.endsWith(cmdExt));
+          if (isOurs) copyFlat(e.name);
+        }
+      }
+      for (const file of flatPreviousFiles) {
+        if (copiedFlat.has(file) || flatForeignOwners.has(file)) continue;
+        fs.rmSync(path.join(cmdDestRoot, file), { force: true });
+      }
+    } else if (fs.existsSync(cmdSrcRoot)) {
       fs.mkdirSync(cmdDestRoot, { recursive: true });
       for (const e of fs.readdirSync(cmdSrcRoot, { withFileTypes: true })) {
         if (e.name !== ns && e.name !== `${ns}${cmdExt}`) continue;
@@ -276,7 +344,56 @@ function discoverGeminiSkills(root: string): Set<string> {
   return ids;
 }
 
-/** New bundles declare their target. Retain shape inference for legacy bundles. */
+/**
+ * Mirror Pi's skill scan: nodes with SKILL.md are skill roots (no recursion
+ * below them); otherwise recurse into subdirectories and inspect direct .md
+ * children of the scan root. A skill is loaded only when it has a non-empty
+ * description; its name comes from frontmatter, falling back to the parent dir.
+ */
+function discoverPiSkills(root: string): Set<string> {
+  const ids = new Set<string>();
+  const walk = (dir: string, isRoot: boolean): void => {
+    const skillFile = path.join(dir, 'SKILL.md');
+    if (fs.existsSync(skillFile) && isDir(dir)) {
+      const name = readGeminiSkillName(skillFile);
+      if (name) ids.add(name);
+      return; // Pi stops recursing once a directory holds SKILL.md
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+      const p = path.join(dir, e.name);
+      if (isDir(p)) {
+        walk(p, false);
+      } else if (isRoot && e.name.endsWith('.md')) {
+        const name = readGeminiSkillName(p);
+        if (name) ids.add(name);
+      }
+    }
+  };
+  walk(root, true);
+  return ids;
+}
+
+/** Find a supported target name in an ancestor path segment of the bundle. */
+function targetFromPath(bundle: string): Target | undefined {
+  const parts = path.resolve(bundle).split(path.sep).filter(Boolean).reverse();
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (Object.hasOwn(TARGETS, part)) return getTarget(part);
+    for (const id of Object.keys(TARGETS)) {
+      if (new RegExp(`(?:^|[-_.])${id}(?:$|[-_.])`).test(part)) return getTarget(id);
+    }
+  }
+  return undefined;
+}
+
+/** New bundles declare their target. Retain shape and path inference for legacy bundles. */
 function targetForBundle(a: Args, bundle: string, metadata?: BundleMetadata): Target {
   if (a.targetExplicit) {
     const target = getTarget(a.target);
@@ -290,7 +407,6 @@ function targetForBundle(a: Args, bundle: string, metadata?: BundleMetadata): Ta
   if (fs.existsSync(path.join(bundle, 'SKILL.md'))) return getTarget('codex');
   if (fs.existsSync(path.join(bundle, ns, 'SKILL.md'))) {
     const outRoot = path.dirname(bundle);
-    if (path.basename(outRoot) === 'gemini') return getTarget('gemini');
     const cmdRoot = path.join(outRoot, 'commands');
     if (fs.existsSync(path.join(cmdRoot, `${ns}.toml`))) return getTarget('gemini');
     const nsCmdDir = path.join(cmdRoot, ns);
@@ -300,6 +416,8 @@ function targetForBundle(a: Args, bundle: string, metadata?: BundleMetadata): Ta
     ) {
       return getTarget('gemini');
     }
+    const fromPath = targetFromPath(bundle);
+    if (fromPath) return fromPath;
     return getTarget('opencode');
   }
   return getTarget(a.target);
@@ -324,7 +442,7 @@ function cmdInstall(a: Args): number {
     );
     return 1;
   }
-  if (metadata) {
+  if (metadata && target.id === 'gemini') {
     const found = discoverGeminiSkills(bundle);
     const missing = metadata.skills.filter((name) => !found.has(name));
     const unexpected = [...found].filter((name) => !metadata.skills.includes(name));
@@ -355,6 +473,10 @@ function cmdInstall(a: Args): number {
   } else if (target.id === 'gemini') {
     process.stdout.write(
       `Run /skills reload and /commands reload in Gemini CLI (or restart); invoke /${ns}:<command> or activate skill ${ns}-<skill>.\n`,
+    );
+  } else if (target.id === 'pi') {
+    process.stdout.write(
+      `Run /reload in Pi (or restart); invoke /${ns} or /skill:${ns}-<skill>.\n`,
     );
   } else {
     process.stdout.write(
@@ -395,6 +517,30 @@ function cmdVerify(a: Args): number {
     const { commands } = installBundle(bundle, tmp, target, ns, metadata);
     const root = path.join(tmp, target.skillsDir);
 
+    const commandProblems: string[] = [];
+    if (target.commandLayout === 'flat' && target.commandsDir && metadata) {
+      const expectedCommands = metadata.commandFiles ?? [];
+      if ((metadata.commands ?? 0) !== expectedCommands.length) {
+        commandProblems.push(
+          `bundle metadata command count ${metadata.commands ?? 0} != commandFiles ${expectedCommands.length}`,
+        );
+      }
+      const commandRoot = path.join(tmp, target.commandsDir);
+      for (const file of expectedCommands) {
+        if (!fs.existsSync(path.join(commandRoot, file))) {
+          commandProblems.push(`prompt template not installed by ${target.id}: ${file}`);
+        }
+      }
+      if (fs.existsSync(commandRoot)) {
+        const actual = fs.readdirSync(commandRoot).filter((f) => f.endsWith('.md'));
+        for (const file of actual) {
+          if (!expectedCommands.includes(file)) {
+            commandProblems.push(`unexpected prompt template installed: ${file}`);
+          }
+        }
+      }
+    }
+
     let found: Set<string>;
     if (target.id === 'codex') {
       const out = execFileSync('codex', ['debug', 'prompt-input', 'x'], {
@@ -406,6 +552,8 @@ function cmdVerify(a: Args): number {
       for (const m of out.matchAll(new RegExp(`\\b(${ns}:[a-z][a-z0-9-]*)`, 'g'))) found.add(m[1]);
     } else if (target.id === 'gemini') {
       found = discoverGeminiSkills(root);
+    } else if (target.id === 'pi') {
+      found = discoverPiSkills(root);
     } else {
       found = discoverOpenCodeSkills(root);
     }
@@ -416,10 +564,14 @@ function cmdVerify(a: Args): number {
       `verify ${ns} (${target.id}): expected ${expected.size}, ` +
         `discovered ${[...found].filter((n) => expected.has(n)).length}\n`,
     );
-    if (missing.length || unexpected.length) {
+    if (missing.length || unexpected.length || commandProblems.length) {
       for (const m of missing) process.stdout.write(`  ✗ not discovered by ${target.id}: ${m}\n`);
       for (const name of unexpected) process.stdout.write(`  ✗ unexpected discoverable skill: ${name}\n`);
-      process.stderr.write(`FAILED: ${missing.length} missing, ${unexpected.length} unexpected skill(s).\n`);
+      for (const problem of commandProblems) process.stdout.write(`  ✗ ${problem}\n`);
+      process.stderr.write(
+        `FAILED: ${missing.length} missing, ${unexpected.length} unexpected skill(s)` +
+          `${commandProblems.length ? `, ${commandProblems.length} command problem(s)` : ''}.\n`,
+      );
       return 1;
     }
     if (target.id === 'opencode') {
@@ -431,6 +583,11 @@ function cmdVerify(a: Args): number {
       process.stdout.write(
         `  ✓ Gemini skill layout and frontmatter validated (1-level flat skills` +
           `${commands ? `, ${commands} TOML command entr${commands === 1 ? 'y' : 'ies'}` : ''})\n`,
+      );
+    } else if (target.id === 'pi') {
+      process.stdout.write(
+        `  ✓ Pi skill layout and frontmatter validated (rootless prefixed skills` +
+          `${commands ? `, ${commands} prompt template${commands === 1 ? '' : 's'}` : ''})\n`,
       );
     } else {
       process.stdout.write(`  ✓ all skills discovered & loaded by Codex (no model call)\n`);
